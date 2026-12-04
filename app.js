@@ -7,7 +7,7 @@
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const PLN = new Intl.NumberFormat('pl-PL', { style: 'currency', currency: 'PLN' });
   const N2 = new Intl.NumberFormat('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const N4 = new Intl.NumberFormat('pl-PL', { maximumFractionDigits: 6 });
+  const N4 = new Intl.NumberFormat('pl-PL', { maximumFractionDigits: 8 });
   const money = v => PLN.format(v || 0);
   const pct = v => v == null ? '–' : (v * 100).toLocaleString('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%';
   const sign = v => v > 0.004 ? 'pos' : v < -0.004 ? 'neg' : '';
@@ -19,7 +19,9 @@
   const num = C.num;
 
   const ACCOUNT_TYPES = { IKE: 'IKE', IKZE: 'IKZE', MAKL: 'Rachunek maklerski', OBL: 'Obligacje skarbowe' };
-  const CLASSES = ['Akcje', 'ETF akcyjny', 'ETF obligacyjny', 'Obligacje korporacyjne', 'Obligacje skarbowe', 'Złoto i surowce', 'Gotówka', 'Inne'];
+  const CLASSES = ['Akcje', 'Obligacje', 'Rynek pieniężny', 'Mieszane', 'Złoto i surowce', 'Nieruchomości', 'Kryptowaluty', 'Inne'];
+  const OLD_CLS = { 'ETF akcyjny': 'Akcje', 'ETF obligacyjny': 'Obligacje', 'Obligacje korporacyjne': 'Obligacje', 'Obligacje skarbowe': 'Obligacje', 'Gotówka': 'Rynek pieniężny' };
+  const KIND_DEF_CLS = { STOCK: 'Akcje', ETF: 'Akcje', FUND: 'Mieszane', CRYPTO: 'Kryptowaluty' };
   const CURRENCIES = ['PLN', 'USD', 'EUR', 'GBP', 'CHF'];
   const TX_TYPES = {
     DEP: 'Wpłata', WDR: 'Wypłata', BUY: 'Kupno', SELL: 'Sprzedaż', DIV: 'Dywidenda', INT: 'Odsetki',
@@ -183,6 +185,7 @@
   function afterUnlock() {
     $('#lock').hidden = true; $('#app').hidden = false;
     S.settings = Object.assign({ proxy: '', autolockMin: 3 }, S.settings || {});
+    for (const i of S.instruments) { if (OLD_CLS[i.cls]) i.cls = OLD_CLS[i.cls]; if (!i.kind) i.kind = C.kindOf(i); }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     touch(); render();
   }
@@ -272,29 +275,66 @@
   }
 
   /* ---------- Notowania (Stooq) ---------- */
-  function proxied(url) { const p = (S.settings.proxy || '').trim(); return p ? p + encodeURIComponent(url) : url; }
+  // Pobiera tekst: najpierw bezposrednio, przy bledzie (np. CORS) przez proxy z Ustawien.
+  async function getText(url) {
+    const proxy = (S.settings.proxy || '').trim();
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (r.ok) return await r.text();
+      if (!proxy) throw new Error('HTTP ' + r.status);
+    } catch (e) { if (!proxy) throw e; }
+    const r = await fetch(proxy + encodeURIComponent(url), { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.text();
+  }
+  const KNF = 'https://wybieramfundusze-api.knf.gov.pl';
+  async function knfSearch(q) {
+    const j = JSON.parse(await getText(KNF + '/v1/subfunds?size=30&search=' + encodeURIComponent(q)));
+    return (j.content || []).map(o => ({ id: o.subfundId != null ? o.subfundId : o.id, name: o.name || o.subfundName || o.fullName || ('subfundusz ' + (o.subfundId || o.id)) }));
+  }
+  async function knfPrice(i) {
+    let url = KNF + '/v1/valuations/units?size=5&sort=date,desc&subfundId=' + encodeURIComponent(i.knf);
+    url += i.knfUnit ? '&unit=' + encodeURIComponent(i.knfUnit) : '&isPrimary=true';
+    const j = JSON.parse(await getText(url));
+    const v = (j.content || []).filter(x => isFinite(parseFloat(x.valuation))).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+    if (!v) throw new Error('brak wyceny w KNF');
+    i.price = parseFloat(v.valuation); i.priceDate = String(v.date).slice(0, 10); if (v.currency) i.currency = v.currency;
+    return true;
+  }
   async function stooqClose(sym) {
     const url = 'https://stooq.com/q/l/?s=' + encodeURIComponent(sym.toLowerCase()) + '&f=sd2c&h&e=csv';
-    const r = await fetch(proxied(url), { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const lines = (await r.text()).trim().split(/\r?\n/);
+    const lines = (await getText(url)).trim().split(/\r?\n/);
     const cols = (lines[1] || '').split(',');
     const close = parseFloat(cols[2]);
     if (!isFinite(close)) throw new Error('brak danych dla ' + sym);
     return { price: close, date: cols[1] };
   }
+  async function coingecko(list) {
+    const ids = [...new Set(list.map(i => i.cg.toLowerCase()))].join(',');
+    const j = JSON.parse(await getText('https://api.coingecko.com/api/v3/simple/price?ids=' + encodeURIComponent(ids) + '&vs_currencies=pln')), miss = [];
+    for (const i of list) {
+      const v = j[i.cg.toLowerCase()];
+      if (v && isFinite(v.pln)) { i.price = v.pln; i.currency = 'PLN'; i.priceDate = today(); } else miss.push(i.symbol);
+    }
+    if (miss.length) throw new Error('brak kursu dla ' + miss.join(', '));
+    return true;
+  }
   async function refreshPrices() {
     const used = new Set();
     const jobs = [];
+    const cg = S.instruments.filter(i => i.kind === 'CRYPTO' && i.cg);
+    if (cg.length) jobs.push(coingecko(cg).catch(e => 'CoinGecko: ' + e.message));
     for (const i of S.instruments) {
+      if (i.kind === 'CRYPTO') continue;
       if (i.currency && i.currency !== 'PLN') used.add(i.currency);
+      if (i.kind === 'FUND' && i.knf) { jobs.push(knfPrice(i).catch(e => i.symbol + ': ' + e.message)); continue; }
       if (!i.stooq) continue;
       jobs.push(stooqClose(i.stooq).then(r => { i.price = r.price; i.priceDate = r.date; return true; }).catch(e => i.symbol + ': ' + e.message));
     }
     for (const c of used) {
       jobs.push(stooqClose(c.toLowerCase() + 'pln').then(r => { S.fx[c] = { rate: r.price, date: r.date }; return true; }).catch(e => c + 'PLN: ' + e.message));
     }
-    if (!jobs.length) return toast('Brak instrumentów z symbolem Stooq.');
+    if (!jobs.length) return toast('Brak walorów z symbolem Stooq, KNF albo CoinGecko.');
     toast('Pobieram notowania…', 10000);
     const res = await Promise.all(jobs);
     const errs = res.filter(x => x !== true);
@@ -306,17 +346,18 @@
   }
 
   /* ---------- Widoki ---------- */
-  let tab = 'dash';
-  const TITLES = { dash: 'Pulpit', tx: 'Transakcje', inst: 'Instrumenty', an: 'Analiza', set: 'Ustawienia' };
+  let tab = 'dash', curAcc = null;
+  const TITLES = { dash: 'Pulpit', acc: 'Konto', tx: 'Transakcje', inst: 'Walory', an: 'Analiza', set: 'Ustawienia' };
   const accName = id => { const a = S.accounts.find(x => x.id === id); return a ? a.name : '?'; };
   const instOf = id => S.instruments.find(x => x.id === id);
 
   function render() {
     if (!S) return;
-    $('#title').textContent = TITLES[tab];
-    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    if (tab === 'acc' && !S.accounts.some(a => a.id === curAcc)) tab = 'dash';
+    $('#title').textContent = tab === 'acc' ? accName(curAcc) : TITLES[tab];
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === (tab === 'acc' ? 'dash' : tab)));
     const v = $('#view');
-    v.innerHTML = ({ dash: viewDash, tx: viewTx, inst: viewInst, an: viewAn, set: viewSet })[tab]();
+    v.innerHTML = ({ dash: viewDash, acc: viewAcc, tx: viewTx, inst: viewInst, an: viewAn, set: viewSet })[tab]();
     window.scrollTo(0, 0);
   }
 
@@ -333,27 +374,74 @@
       <p class="small muted">Ostatnia aktualizacja cen: ${esc(upd)}</p></div>`;
     h += '<div class="card"><h2>Konta</h2>';
     for (const a of R.accounts) {
-      h += `<div class="row"><div class="main"><b>${esc(a.account.name)}</b><span class="small muted">${esc(ACCOUNT_TYPES[a.account.type] || '')} · XIRR <span class="${sign(a.xirr)}">${pct(a.xirr)}</span></span></div>
+      h += `<div class="row click" data-act="open-acc" data-id="${a.account.id}"><div class="main"><b>${esc(a.account.name)}</b><span class="small muted">${esc(ACCOUNT_TYPES[a.account.type] || '')} · XIRR <span class="${sign(a.xirr)}">${pct(a.xirr)}</span></span></div>
         <div class="right"><b class="num">${money(a.value)}</b><div class="small num ${sign(a.gain)}">${a.gain >= 0 ? '+' : ''}${money(a.gain)}</div></div></div>`;
       for (const w of a.warnings) h += `<div class="warn">${esc(w)}</div>`;
     }
     h += '</div>';
-    if (!S.txs.length) h += `<div class="card"><p>Zacznij od wpłaty na konto, potem dodaj zakupy. Przycisk <b>+</b> jest na karcie Transakcje.</p></div>`;
+    if (!S.txs.length) h += `<div class="card"><p>Dotknij konta, aby dodać wpłatę i walory (akcje, ETF, fundusze, obligacje skarbowe, kryptowaluty).</p></div>`;
+    return h;
+  }
+
+  function viewAcc() {
+    const R = C.compute(S, today());
+    const a = R.accounts.find(x => x.account.id === curAcc);
+    const acc = a.account;
+    let h = `<button class="btn sec" data-act="back">&#8592; Pulpit</button>
+      <div class="card" style="margin-top:10px"><h2>${esc(ACCOUNT_TYPES[acc.type])}</h2><p class="hero num">${money(a.value)}</p>
+      <div class="kpis"><div class="kpi"><div class="l">Zysk</div><div class="v num ${sign(a.gain)}">${money(a.gain)}</div></div>
+      <div class="kpi"><div class="l">XIRR</div><div class="v num ${sign(a.xirr)}">${pct(a.xirr)}</div></div></div>
+      <div class="btns"><button class="btn" data-act="acc-buy">+ Kup walor</button><button class="btn" data-act="acc-bond">+ Obligacje skarbowe</button>
+      <button class="btn sec" data-act="acc-dep">Wpłata</button><button class="btn sec" data-act="acc-other">Inna operacja</button>
+      <button class="btn sec" data-act="prices">&#8635; Odśwież wyceny</button></div></div>`;
+    for (const w of a.warnings) h += `<div class="warn">${esc(w)}</div>`;
+    if ((acc.type === 'IKE' || acc.type === 'IKZE') && a.positions.some(p => p.instrument.kind === 'CRYPTO'))
+      h += '<div class="warn">Kryptowaluty nie mogą być na IKE/IKZE. Sprawdź, czy wybrano właściwe konto.</div>';
+    const groups = {};
+    for (const p of a.positions) (groups[p.kind] = groups[p.kind] || []).push(p);
+    const order = Object.values(C.KINDS);
+    for (const k of Object.keys(groups).sort((x, y) => order.indexOf(x) - order.indexOf(y))) {
+      const list = groups[k].sort((x, y) => y.value - x.value);
+      h += `<div class="card"><h2>${esc(k)} · ${money(list.reduce((s, p) => s + p.value, 0))}</h2>`;
+      for (const p of list) {
+        const I = p.instrument, res = p.value - p.cost;
+        h += `<div class="row click" data-act="pos" data-id="${I.id}"><div class="main"><b>${esc(I.symbol)}</b>
+          <span class="small muted">${[esc(I.name || ''), N4.format(p.qty) + (I.kind === 'FUND' ? ' j.u.' : ''), esc(p.note || '')].filter(Boolean).join(' · ')}</span></div>
+          <div class="right"><b class="num">${money(p.value)}</b><div class="small num ${sign(res)}">${p.cost > 0 ? pct(p.value / p.cost - 1) : ''}</div></div></div>`;
+      }
+      h += '</div>';
+    }
+    const bonds = R.bondRows.filter(b => b.accountId === curAcc);
+    if (bonds.length) {
+      h += `<div class="card"><h2>${esc(C.RETAIL)} · ${money(bonds.reduce((s, b) => s + b.value, 0))}</h2>`;
+      for (const b of bonds) h += `<div class="row click" data-act="edit-tx" data-id="${b.tx.id}"><div class="main"><b>${esc(b.tx.bond.series || b.tx.bond.kind)}</b>
+        <span class="small muted">${b.qty} szt. · od ${b.tx.date} · ${b.unit.matured ? 'do wykupu' : 'okres ' + b.unit.period + '/' + b.unit.periods} · ${pct(b.unit.rate)}${b.unit.estimated ? '*' : ''}</span></div>
+        <div class="right"><b class="num">${money(b.value)}</b><div class="small num ${sign(b.value - b.cost)}">${pct(b.value / b.cost - 1)}</div></div></div>`;
+      h += '</div>';
+    }
+    h += `<div class="card"><div class="row"><div class="main"><b>Gotówka</b></div><div class="right num ${a.cash < 0 ? 'neg' : ''}">${money(a.cash)}</div></div></div>`;
+    const txs = S.txs.filter(t => t.accountId === curAcc).sort((x, y) => y.date.localeCompare(x.date)).slice(0, 10);
+    if (txs.length) {
+      h += '<div class="card"><h2>Ostatnie operacje</h2>';
+      for (const t of txs) { const c = txCash(t); h += `<div class="row click" data-act="edit-tx" data-id="${t.id}"><div class="main"><b>${txLabel(t)}</b><span class="small muted">${t.date}</span></div><div class="right num ${sign(c)}">${c >= 0 ? '+' : ''}${money(c)}</div></div>`; }
+      h += '</div>';
+    }
     return h;
   }
 
   function txLabel(t) {
     const I = instOf(t.instrumentId);
     switch (t.type) {
-      case 'BUY': case 'SELL': return `${TX_TYPES[t.type]} ${esc(I ? I.symbol : '?')} · ${N4.format(num(t.qty))} × ${N2.format(num(t.price))} ${esc(I ? I.currency : '')}`;
+      case 'BUY': case 'SELL': return `${TX_TYPES[t.type]} ${esc(I ? I.symbol : '?')} · ${N4.format(num(t.qty))} × ${N4.format(num(t.price))} ${esc(I ? I.currency : '')}`;
       case 'BOND': return `Obligacje ${esc(t.bond.series || t.bond.kind)} · ${num(t.qty)} szt.`;
       case 'BRED': { const L = S.txs.find(x => x.id === t.lotId); return `Wykup ${esc(L ? (L.bond.series || L.bond.kind) : '?')} · ${num(t.qty)} szt.`; }
       default: return TX_TYPES[t.type] + (I ? ' ' + esc(I.symbol) : '') + (t.note ? ' · ' + esc(t.note) : '');
     }
   }
   function txCash(t) {
-    const q = num(t.qty), p = num(t.price), fx = num(t.fx) || 1, fee = num(t.fee), a = num(t.amount);
-    return ({ DEP: a, WDR: -a, DIV: a, INT: a, FEE: -a, BUY: -(q * p * fx + fee), SELL: q * p * fx - fee, BOND: -q * p, BRED: a })[t.type] || 0;
+    const q = num(t.qty), fx = num(t.fx) || 1, fee = num(t.fee), a = num(t.amount), ac = num(t.accrued);
+    const p = ['BUY', 'SELL'].includes(t.type) ? C.unitValue(instOf(t.instrumentId), t.price) : num(t.price);
+    return ({ DEP: a, WDR: -a, DIV: a, INT: a, FEE: -a, BUY: -(q * p * fx + fee + ac), SELL: q * p * fx - fee + ac, BOND: -q * p, BRED: a })[t.type] || 0;
   }
   function viewTx() {
     const list = [...S.txs].sort((a, b) => b.date.localeCompare(a.date) || (b.id > a.id ? 1 : -1));
@@ -370,11 +458,11 @@
 
   function viewInst() {
     let h = '<div class="card">';
-    if (!S.instruments.length) h += '<p class="muted">Dodaj akcje i ETF-y, które masz w portfelu. Obligacje skarbowe dodajesz od razu jako transakcję.</p>';
+    if (!S.instruments.length) h += '<p class="muted">Lista walorów (akcje, ETF, fundusze, kryptowaluty). Obligacje skarbowe dodajesz w koncie przyciskiem „+ Obligacje skarbowe”. Walor dodasz też wprost przy zakupie na koncie.</p>';
     for (const i of S.instruments) {
       h += `<div class="row click" data-act="edit-inst" data-id="${i.id}"><div class="main"><b>${esc(i.symbol)}</b>
-        <span class="small muted">${esc(i.name || '')} · ${esc(i.cls)}${i.stooq ? ' · Stooq: ' + esc(i.stooq) : ''}</span></div>
-        <div class="right"><b class="num">${i.price != null && i.price !== '' ? N2.format(num(i.price)) + ' ' + esc(i.currency) : '–'}</b>
+        <span class="small muted">${esc(C.KINDS[i.kind] || '')} · ${esc(i.cls)}${i.stooq ? ' · Stooq: ' + esc(i.stooq) : ''}${i.cg ? ' · CoinGecko: ' + esc(i.cg) : ''}</span></div>
+        <div class="right"><b class="num">${i.price != null && i.price !== '' ? N4.format(num(i.price)) + ' ' + esc(i.currency) : '–'}</b>
         <div class="small muted">${esc(i.priceDate || '')}</div></div></div>`;
     }
     const fx = Object.entries(S.fx || {});
@@ -401,13 +489,14 @@
     h += `<tr><th>Razem</th><th class="num">${money(R.total)}</th><th class="num">${money(R.deposits - R.withdrawals)}</th><th class="num">${money(R.gain)}</th><th class="num">${pct(R.xirr)}</th></tr>
       </table></div><p class="small muted">XIRR liczy wpłaty i wypłaty z datami. Nie uwzględnia ulgi podatkowej IKZE.</p></div>`;
     h += `<div class="card"><h2>Alokacja: klasy aktywów</h2>${bars(C.groupBy(R.items, 'cls'), total) || '<p class="muted">Brak danych.</p>'}</div>`;
+    h += `<div class="card"><h2>Alokacja: rodzaje walorów</h2>${bars(C.groupBy(R.items, 'kind'), total)}</div>`;
     h += `<div class="card"><h2>Alokacja: konta</h2>${bars(byAcc, total)}</div>`;
     h += `<div class="card"><h2>Alokacja: waluty</h2>${bars(C.groupBy(R.items, 'cur'), total)}</div>`;
     const pos = [];
     for (const a of R.accounts) for (const p of a.positions) pos.push(Object.assign({ acc: a.account.name }, p));
     if (pos.length) {
       h += `<div class="card"><h2>Pozycje</h2><div class="scroll"><table><tr><th>Instrument</th><th>Ilość</th><th>Koszt</th><th>Wartość</th><th>Wynik</th></tr>`;
-      for (const p of pos.sort((a, b) => b.value - a.value)) h += `<tr><td>${esc(p.instrument.symbol)}<div class="small muted">${esc(p.acc)}</div></td><td class="num">${N4.format(p.qty)}</td>
+      for (const p of pos.sort((a, b) => b.value - a.value)) h += `<tr><td>${esc(p.instrument.symbol)}<div class="small muted">${esc(p.acc)} · ${esc(p.kind)}</div></td><td class="num">${N4.format(p.qty)}</td>
         <td class="num">${money(p.cost)}</td><td class="num">${money(p.value)}</td><td class="num ${sign(p.value - p.cost)}">${p.cost > 0 ? pct(p.value / p.cost - 1) : '–'}</td></tr>`;
       h += '</table></div></div>';
     }
@@ -461,7 +550,8 @@
     const fd = Object.fromEntries(new FormData($('#dlg-form')).entries());
     try {
       const keep = await dlgHandler(act, fd);
-      if (!keep) { $('#dlg').close(); await save(); render(); }
+      if (!keep || typeof keep === 'function') { $('#dlg').close(); await save(); render(); }
+      if (typeof keep === 'function') keep();
     } catch (err) { toast(err.message || String(err), 5000); }
   });
   const field = (label, name, val, attrs) => `<label class="f">${label}<input name="${name}" value="${esc(val == null ? '' : val)}" ${attrs || ''}></label>`;
@@ -478,12 +568,14 @@
     h += field('Data', 'date', t.date, 'type="date" required');
     h += select('Konto', 'accountId', t.accountId, accOpts, 'data-rerender');
     if (['BUY', 'SELL'].includes(t.type)) {
-      if (!S.instruments.length) h += '<div class="warn">Najpierw dodaj instrument na karcie Instrumenty.</div>';
-      h += select('Instrument', 'instrumentId', t.instrumentId, S.instruments.map(i => [i.id, i.symbol + (i.name ? ' – ' + i.name : '') + ' (' + i.currency + ')']), 'required');
-      h += field('Ilość', 'qty', t.qty, dec2 + ' required');
-      h += field('Cena za sztukę (w walucie instrumentu)', 'price', t.price, dec2 + ' required');
-      h += field('Kurs waluty do PLN (1 dla PLN)', 'fx', t.fx == null ? 1 : t.fx, dec2);
+      const I = instOf(t.instrumentId);
+      const opts = [['', '– wybierz –']].concat(S.instruments.map(i => [i.id, i.symbol + (i.name ? ' – ' + i.name : '') + ' (' + (C.KINDS[i.kind] || '') + ', ' + i.currency + ')']), [['__new', '+ Nowy walor…']]);
+      h += select('Walor', 'instrumentId', t.instrumentId || '', opts, 'data-inst required');
+      h += field(I && I.kind === 'FUND' ? 'Liczba jednostek uczestnictwa' : I && I.kind === 'CRYPTO' ? 'Ilość (np. 0,0125)' : 'Ilość', 'qty', t.qty, dec2 + ' required');
+      h += field(I && I.kind === 'FUND' ? 'Wycena jednostki (' + I.currency + ')' : 'Cena za jednostkę (' + (I ? I.currency : 'waluta waloru') + ')', 'price', t.price, dec2 + ' required');
+      if (!I || I.currency !== 'PLN') h += field('Kurs waluty do PLN (1 dla PLN)', 'fx', t.fx == null ? (I && S.fx[I.currency] ? S.fx[I.currency].rate : 1) : t.fx, dec2);
       h += field('Prowizja (PLN)', 'fee', t.fee || 0, dec2);
+      if (I && I.kind === 'CRYPTO' && acc && (acc.type === 'IKE' || acc.type === 'IKZE')) h += '<div class="warn">Kryptowalut nie można trzymać na IKE/IKZE.</div>';
     } else if (t.type === 'BOND') {
       const b = t.bond || {};
       h += select('Rodzaj obligacji', 'kind', b.kind || 'EDO', Object.entries(C.BONDS).map(([k, v]) => [k, v.name]));
@@ -514,7 +606,7 @@
       }
       const o = { id: t.id || uid(), type: fd.type, date: fd.date, accountId: fd.accountId, note: fd.note || '' };
       if (['BUY', 'SELL'].includes(o.type)) {
-        if (!fd.instrumentId) throw new Error('Wybierz instrument.');
+        if (!fd.instrumentId || fd.instrumentId === '__new') throw new Error('Wybierz walor.');
         Object.assign(o, { instrumentId: fd.instrumentId, qty: num(fd.qty), price: num(fd.price), fx: num(fd.fx) || 1, fee: num(fd.fee) });
       } else if (o.type === 'BOND') {
         const rates = (fd.rates || '').split(/[;\s]+/).map(s => s.trim()).filter(Boolean).map(num);
@@ -531,34 +623,98 @@
       if (i >= 0) S.txs[i] = o; else S.txs.push(o);
       return false;
     });
-    // przelicz formularz po zmianie typu albo konta
-    $('#dlg-form').querySelectorAll('[data-rerender]').forEach(el => el.addEventListener('change', () => {
+    // przelicz formularz po zmianie typu, konta albo waloru
+    const current = () => {
       const fd = Object.fromEntries(new FormData($('#dlg-form')).entries());
       const nt = Object.assign({}, t, fd);
       if (fd.kind) nt.bond = Object.assign({}, t.bond, { kind: fd.kind, series: fd.series, firstRate: fd.firstRate, margin: fd.margin });
-      txForm(nt, isNew);
-    }));
+      return nt;
+    };
+    $('#dlg-form').querySelectorAll('[data-rerender]').forEach(el => el.addEventListener('change', () => txForm(current(), isNew)));
+    const sel = $('#dlg-form [data-inst]');
+    if (sel) sel.addEventListener('change', () => {
+      const nt = current(); delete nt.fx;
+      if (sel.value === '__new') { nt.instrumentId = ''; instForm({}, true, o => txForm(Object.assign(nt, { instrumentId: o.id }), isNew)); }
+      else txForm(nt, isNew);
+    });
   }
 
-  function instForm(i, isNew) {
-    let h = `<h3>${isNew ? 'Nowy instrument' : 'Edycja instrumentu'}</h3>`;
-    h += field('Symbol (np. CDR, VWRA, ETFBW20TR)', 'symbol', i.symbol, 'required autocomplete="off"');
-    h += field('Nazwa', 'name', i.name, 'autocomplete="off"');
-    h += select('Klasa aktywów', 'cls', i.cls || 'Akcje', CLASSES.map(c => [c, c]));
-    h += select('Waluta notowań', 'currency', i.currency || 'PLN', CURRENCIES.map(c => [c, c]));
-    h += field('Symbol w Stooq (np. cdr, vwra.uk, aapl.us) – puste = cena ręczna', 'stooq', i.stooq, 'autocomplete="off" autocapitalize="none"');
-    h += field('Cena (ręcznie albo z Stooq)', 'price', i.price, dec2);
+  function instForm(i, isNew, onDone) {
+    const kind = i.kind || 'STOCK';
+    let h = `<h3>${isNew ? 'Nowy walor' : 'Edycja waloru'}</h3>`;
+    h += select('Rodzaj waloru', 'kind', kind, Object.entries(C.KINDS), 'data-rerender');
+    if (kind === 'CRYPTO') {
+      h += field('Symbol (np. BTC, ETH)', 'symbol', i.symbol, 'required autocomplete="off"');
+      h += field('Nazwa', 'name', i.name, 'autocomplete="off"');
+      h += field('Identyfikator CoinGecko (np. bitcoin, ethereum, solana)', 'cg', i.cg, 'autocomplete="off" autocapitalize="none"');
+      h += field('Cena za 1 jednostkę w PLN (ręcznie albo z CoinGecko)', 'price', i.price, dec2);
+      h += '<p class="small muted">Identyfikator znajdziesz w adresie strony monety na coingecko.com, np. coingecko.com/pl/waluty/<b>bitcoin</b>.</p>';
+    } else {
+      h += field(kind === 'FUND' ? 'Skrót (np. nazwa subfunduszu)' : 'Symbol (np. CDR, VWRA, ETFBW20TR)', 'symbol', i.symbol, 'required autocomplete="off"');
+      h += field('Nazwa', 'name', i.name, 'autocomplete="off"');
+      h += select('Klasa aktywów', 'cls', i.cls || KIND_DEF_CLS[kind], CLASSES.filter(c => c !== 'Kryptowaluty').map(c => [c, c]));
+      h += select('Waluta', 'currency', i.currency || 'PLN', CURRENCIES.map(c => [c, c]));
+      if (kind === 'FUND') {
+        h += `<label class="f">Wycena z KNF – wpisz nazwę funduszu (np. Skarbiec Akcja)<div style="display:flex;gap:6px;margin-top:4px">
+          <input id="knf-q" autocomplete="off" style="flex:1;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)">
+          <button type="button" class="btn sec" id="knf-go">Szukaj</button></div></label>
+          <div id="knf-res"></div>
+          <input type="hidden" name="knf" value="${esc(i.knf || '')}">
+          ${field('Kategoria jednostki (np. A; puste = podstawowa)', 'knfUnit', i.knfUnit, 'autocomplete="off"')}
+          <p class="small muted" id="knf-cur">${i.knf ? 'Wybrano subfundusz KNF nr ' + esc(i.knf) : 'Bez wyboru z KNF wycenę wpisujesz ręcznie.'}</p>`;
+      } else h += field('Symbol w Stooq (np. cdr, vwra.uk, aapl.us) – puste = cena ręczna', 'stooq', i.stooq, 'autocomplete="off" autocapitalize="none"');
+      h += field(kind === 'FUND' ? 'Wycena jednostki uczestnictwa' : 'Cena (ręcznie albo ze Stooq)', 'price', i.price, dec2);
+    }
     const used = !isNew && S.txs.some(t => t.instrumentId === i.id);
     h += btns(!isNew && !used);
     openDlg(h, async (act, fd) => {
       if (act === 'del') { S.instruments = S.instruments.filter(x => x.id !== i.id); return false; }
-      const o = Object.assign({}, i, { id: i.id || uid(), symbol: fd.symbol.trim().toUpperCase(), name: fd.name.trim(), cls: fd.cls, currency: fd.currency,
-        stooq: fd.stooq.trim().toLowerCase(), price: fd.price === '' ? null : num(fd.price) });
-      if (fd.price !== '' && num(fd.price) !== num(i.price)) o.priceDate = today();
+      const sym = (fd.symbol || '').trim().toUpperCase();
+      if (!sym) throw new Error('Podaj symbol.');
+      const o = Object.assign({}, i, { id: i.id || uid(), kind: fd.kind, symbol: sym, name: (fd.name || '').trim(),
+        price: fd.price === '' || fd.price == null ? null : num(fd.price) });
+      if (fd.kind === 'CRYPTO') Object.assign(o, { cls: 'Kryptowaluty', currency: 'PLN', cg: (fd.cg || '').trim().toLowerCase(), stooq: '' });
+      else Object.assign(o, { cls: fd.cls, currency: fd.currency, stooq: (fd.stooq || '').trim().toLowerCase(), cg: '',
+        knf: fd.kind === 'FUND' ? (fd.knf || '') : '', knfUnit: fd.kind === 'FUND' ? (fd.knfUnit || '').trim().toUpperCase() : '' });
+      if (o.price != null && num(o.price) !== num(i.price)) o.priceDate = today();
       const k = S.instruments.findIndex(x => x.id === o.id);
       if (k >= 0) S.instruments[k] = o; else S.instruments.push(o);
-      return false;
+      return onDone ? () => onDone(o) : false;
     });
+    $('#dlg-form [data-rerender]').addEventListener('change', () => {
+      const fd = Object.fromEntries(new FormData($('#dlg-form')).entries());
+      instForm(Object.assign({}, i, fd, { cls: fd.kind !== kind ? undefined : fd.cls }), isNew, onDone);
+    });
+    const go = $('#knf-go');
+    if (go) {
+      const run = async () => {
+        const q = $('#knf-q').value.trim(); if (q.length < 3) return toast('Wpisz min. 3 znaki.');
+        $('#knf-res').innerHTML = '<p class="small muted">Szukam w KNF…</p>';
+        try {
+          const list = await knfSearch(q);
+          $('#knf-res').innerHTML = list.length ? list.map(x => `<div class="row click" data-knf="${esc(x.id)}" data-name="${esc(x.name)}"><span>${esc(x.name)}</span><span class="muted">wybierz</span></div>`).join('') : '<p class="small muted">Nic nie znaleziono.</p>';
+        } catch (e) {
+          $('#knf-res').innerHTML = '<p class="small neg">Błąd KNF: ' + esc(e.message) + '. Jeśli to CORS – ustaw proxy w Ustawieniach.</p>';
+        }
+      };
+      go.onclick = run;
+      $('#knf-q').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); run(); } };
+      $('#knf-res').onclick = async e => {
+        const r = e.target.closest('[data-knf]'); if (!r) return;
+        const f = $('#dlg-form');
+        f.elements['knf'].value = r.dataset.knf;
+        if (!f.elements['name'].value) f.elements['name'].value = r.dataset.name;
+        if (!f.elements['symbol'].value) f.elements['symbol'].value = r.dataset.name.replace(/\(.*\)/, '').trim().slice(0, 30).toUpperCase();
+        $('#knf-res').innerHTML = '';
+        $('#knf-cur').textContent = 'Wybrano: ' + r.dataset.name + '. Pobieram wycenę…';
+        try {
+          const tmp = { knf: f.elements['knf'].value, knfUnit: f.elements['knfUnit'].value.trim().toUpperCase() };
+          await knfPrice(tmp);
+          f.elements['price'].value = String(tmp.price).replace('.', ',');
+          $('#knf-cur').textContent = 'Wybrano: ' + r.dataset.name + '. Wycena ' + tmp.price + ' ' + (tmp.currency || '') + ' z ' + tmp.priceDate + '.';
+        } catch (err) { $('#knf-cur').textContent = 'Wybrano: ' + r.dataset.name + '. Wyceny nie pobrano (' + err.message + ').'; }
+      };
+    }
   }
 
   function accForm(a, isNew) {
@@ -609,6 +765,13 @@
     try {
       switch (el.dataset.act) {
         case 'lock': lock(); break;
+        case 'open-acc': curAcc = id; tab = 'acc'; render(); break;
+        case 'back': tab = 'dash'; render(); break;
+        case 'acc-buy': txForm({ type: 'BUY', date: today(), accountId: curAcc }, true); break;
+        case 'acc-bond': txForm({ type: 'BOND', date: today(), accountId: curAcc }, true); break;
+        case 'acc-dep': txForm({ type: 'DEP', date: today(), accountId: curAcc }, true); break;
+        case 'acc-other': txForm({ type: 'SELL', date: today(), accountId: curAcc }, true); break;
+        case 'pos': instForm(S.instruments.find(i => i.id === id), false); break;
         case 'prices': await refreshPrices(); break;
         case 'new-tx': txForm({ type: 'DEP', date: today(), accountId: (S.accounts[0] || {}).id }, true); break;
         case 'edit-tx': txForm(JSON.parse(JSON.stringify(S.txs.find(t => t.id === id))), false); break;

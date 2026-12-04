@@ -25,17 +25,27 @@ Ustawienia → „Eksportuj kopię” → w menu udostępniania wybierz „Dysk�
 Plik jest zaszyfrowany PIN-em. Przywrócenie: „Przywróć z pliku” + PIN z dnia eksportu.
 Po przywróceniu włącz biometrię ponownie.
 
-## 4. Notowania online (Stooq)
+## 4. Walory na kontach
+
+Na Pulpicie dotknij konta (IKE, IKZE, rachunek maklerski…). W widoku konta:
+- **+ Kup walor** – akcje, ETF, fundusze inwestycyjne, kryptowaluty. W polu „Walor” wybierz „+ Nowy walor…”, aby dodać go od razu.
+- **+ Obligacje skarbowe** – EDO, COI, TOS, ROS, ROD, OTS, ROR, DOR.
+- **Wpłata**, **Inna operacja** – sprzedaż, dywidenda, odsetki, opłata, wypłata, wykup obligacji.
+
+Fundusze (np. Skarbiec24): w formularzu waloru wpisz nazwę funduszu i kliknij „Szukaj”. Aplikacja pobiera dzienną wycenę jednostki z oficjalnego API KNF (wybieramfundusze-api.knf.gov.pl). Kategorię jednostki (np. A) podaj, jeśli masz inną niż podstawowa.
+Kryptowaluty: cena w PLN pobierana z CoinGecko (pole „Identyfikator CoinGecko”, np. `bitcoin`). Aplikacja ostrzega, gdy kryptowaluta jest na IKE/IKZE.
+
+## 5. Notowania online (Stooq, KNF, CoinGecko)
 
 - Przy instrumencie wpisz symbol Stooq: `cdr` (GPW), `aapl.us` (USA), `vwra.uk` (Londyn), `eunl.de` (Xetra).
 - Kursy walut aplikacja pobiera automatycznie (`usdpln`, `eurpln` …).
-- Jeśli pobieranie nie działa (blokada CORS albo zmiany po stronie Stooq):
+- Jeśli pobieranie nie działa (blokada CORS albo zmiany po stronie serwisu):
   1. Utwórz bezpłatne konto Cloudflare → Workers → „Create Worker”.
   2. Wklej kod z `worker.js` → Deploy.
   3. W aplikacji: Ustawienia → Adres proxy: `https://<nazwa>.<konto>.workers.dev/?url=`
 - Zawsze możesz wpisać cenę ręcznie (pole „Cena” w instrumencie).
 
-## 5. Obligacje skarbowe
+## 6. Obligacje skarbowe
 
 - Dodajesz je jako transakcję „Zakup obligacji skarbowych”: rodzaj, seria, liczba, oprocentowanie 1. okresu, marża.
 - Od 2. okresu oprocentowanie EDO/COI/ROS/ROD = inflacja r/r (GUS, 2 miesiące przed początkiem okresu) + marża.
@@ -43,13 +53,13 @@ Po przywróceniu włącz biometrię ponownie.
 - Gdy brak danych, aplikacja przyjmuje ostatnią znaną stawkę i oznacza ją `*`.
 - Wartość jest brutto: bez podatku Belki i opłaty za wcześniejszy wykup. Dla COI/ROR/DOR zawiera wypłacone odsetki (nie dodawaj ich osobno).
 
-## 6. Jak wpisywać dane, aby XIRR był poprawny
+## 7. Jak wpisywać dane, aby XIRR był poprawny
 
 - **Wpłata / Wypłata** = pieniądze z zewnątrz. Od nich liczy się XIRR.
 - Kupno, sprzedaż, dywidendy, odsetki, opłaty zmieniają gotówkę na koncie.
 - Zakup w walucie: cena w walucie instrumentu + kurs do PLN z dnia transakcji. Gotówka konta jest liczona w PLN.
 
-## 7. Ograniczenia wersji 1
+## 8. Ograniczenia wersji 1
 
 - Brak automatycznej synchronizacji z Dyskiem Google (etap 2).
 - Brak importu CSV z domów maklerskich.

@@ -26,6 +26,22 @@
     ROD: { name: 'ROD 12-letnie rodzinne, inflacja', months: 144, per: 12, cap: true, idx: 'cpi' }
   };
 
+  // Rodzaje walorow (typ instrumentu). Klasa aktywow jest osobnym polem (cls).
+  const KINDS = { STOCK: 'Akcje', ETF: 'ETF', FUND: 'Fundusze inwestycyjne', CRYPTO: 'Kryptowaluty' };
+  const RETAIL = 'Obligacje skarbowe detaliczne';
+  function kindOf(I) { return I && I.kind ? I.kind : (I && /ETF/.test(I.cls || '') ? 'ETF' : 'STOCK'); }
+  // Wartosc 1 sztuki z ceny: obligacje notowane maja cene w % nominalu.
+  function unitValue(I, price) { return kindOf(I) === 'BOND' ? num(I.nominal || 1000) * num(price) / 100 : num(price); }
+  // Odsetki narosle na 1 sztuke obligacji notowanej (w walucie instrumentu), metoda dni rzeczywiste / dlugosc okresu.
+  function accrued(I, asOfStr) {
+    if (kindOf(I) !== 'BOND' || !I.maturity || !num(I.coupon)) return 0;
+    const f = Math.max(1, Math.round(num(I.freq) || 1)), step = 12 / f, asOf = pd(asOfStr), mat = pd(I.maturity);
+    if (asOf >= mat) return 0;
+    let k = 0, next = mat, prev = addMonths(mat, -step);
+    while (prev > asOf && k < 2000) { k++; next = prev; prev = addMonths(mat, -(k + 1) * step); }
+    return num(I.nominal || 1000) * num(I.coupon) / 100 / f * (asOf - prev) / (next - prev);
+  }
+
   /* Wartosc 1 obligacji (nominal 100 zl) na dzien asOf.
      lot: {kind, date, firstRate (%), margin (%), rates: [% dla okresu 2, 3, ...]}
      inflation: {'RRRR-MM': inflacja r/r w %}.
@@ -101,7 +117,7 @@
         case 'DIV': case 'INT': A.cash += amount; break;
         case 'FEE': A.cash -= amount; break;
         case 'BUY': {
-          const cost = qty * price * fx + fee;
+          const cost = qty * unitValue(inst[t.instrumentId], price) * fx + fee + num(t.accrued);
           A.cash -= cost;
           const p = A.positions[t.instrumentId] || (A.positions[t.instrumentId] = { qty: 0, cost: 0 });
           p.qty += qty; p.cost += cost; p.lastFx = fx; break;
@@ -110,7 +126,7 @@
           const p = A.positions[t.instrumentId] || (A.positions[t.instrumentId] = { qty: 0, cost: 0 });
           const avg = p.qty > 0 ? p.cost / p.qty : 0;
           p.cost -= avg * qty; p.qty -= qty;
-          A.cash += qty * price * fx - fee; break;
+          A.cash += qty * unitValue(inst[t.instrumentId], price) * fx - fee + num(t.accrued); break;
         }
         case 'BOND': A.cash -= qty * price; A.bonds[t.id] = { tx: t, qty, cost: qty * price }; break;
         case 'BRED': {
@@ -126,20 +142,22 @@
       const A = acc[id];
       let value = A.cash;
       const posRows = [];
-      if (Math.abs(A.cash) > 0.004) items.push({ accountId: id, cls: 'Gotówka', cur: 'PLN', value: A.cash });
+      if (Math.abs(A.cash) > 0.004) items.push({ accountId: id, cls: 'Gotówka', kind: 'Gotówka', cur: 'PLN', value: A.cash });
       if (A.cash < -0.01) A.warnings.push('Ujemna gotówka – dodaj wpłatę przed zakupem.');
       for (const iid in A.positions) {
         const p = A.positions[iid];
         if (Math.abs(p.qty) < 1e-9) continue;
         const I = inst[iid] || { symbol: '?', name: '?', cls: 'Inne', currency: 'PLN' };
-        const rate = fxOf(I.currency);
+        const rate = fxOf(I.currency), hasPrice = I.price != null && I.price !== '';
+        const unit = hasPrice ? unitValue(I, I.price) + accrued(I, today) : 0;
         let v, note = '';
-        if (I.price != null && I.price !== '' && rate) v = p.qty * num(I.price) * rate;
-        else if (I.price != null && I.price !== '' && p.lastFx) { v = p.qty * num(I.price) * p.lastFx; note = 'kurs ' + I.currency + ' z ostatniej transakcji'; }
-        else { v = p.cost; note = I.price == null || I.price === '' ? 'brak ceny – wycena po koszcie' : 'brak kursu ' + I.currency + ' – wycena po koszcie'; A.warnings.push(I.symbol + ': ' + note); }
+        if (hasPrice && rate) v = p.qty * unit * rate;
+        else if (hasPrice && p.lastFx) { v = p.qty * unit * p.lastFx; note = 'kurs ' + I.currency + ' z ostatniej transakcji'; }
+        else { v = p.cost; note = !hasPrice ? 'brak ceny – wycena po koszcie' : 'brak kursu ' + I.currency + ' – wycena po koszcie'; A.warnings.push(I.symbol + ': ' + note); }
         value += v;
-        posRows.push({ instrument: I, qty: p.qty, cost: p.cost, value: v, note });
-        items.push({ accountId: id, cls: I.cls || 'Inne', cur: I.currency || 'PLN', value: v });
+        const kind = KINDS[kindOf(I)];
+        posRows.push({ instrument: I, kind, qty: p.qty, cost: p.cost, value: v, note });
+        items.push({ accountId: id, cls: I.cls || 'Inne', kind, cur: I.currency || 'PLN', value: v });
       }
       for (const lid in A.bonds) {
         const b = A.bonds[lid];
@@ -149,7 +167,7 @@
         value += v;
         const row = { accountId: id, tx: b.tx, qty: b.qty, cost: b.cost, unit: bv, value: v };
         res.bondRows.push(row);
-        items.push({ accountId: id, cls: 'Obligacje skarbowe', cur: 'PLN', value: v });
+        items.push({ accountId: id, cls: 'Obligacje', kind: RETAIL, cur: 'PLN', value: v });
       }
       const flows = A.flows.concat(value > 0 ? [{ d: today, a: value }] : []);
       const r = { account: A.account, cash: A.cash, value, deposits: A.deposits, withdrawals: A.withdrawals,
@@ -169,6 +187,6 @@
     return Object.entries(m).map(([k, v]) => ({ key: k, value: v })).sort((a, b) => b.value - a.value);
   }
 
-  const api = { BONDS, bondValue, xirr, compute, groupBy, addMonths, pd, fd, num };
+  const api = { KINDS, RETAIL, kindOf, unitValue, accrued, BONDS, bondValue, xirr, compute, groupBy, addMonths, pd, fd, num };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else g.Calc = api;
 })(typeof window !== 'undefined' ? window : globalThis);
