@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14532d">
+<meta name="color-scheme" content="light dark">
+<title>Portfel</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="lock" class="lock">
+  <div class="lock-box">
+    <img src="icons/icon-192.png" alt="" width="72" height="72">
+    <h1>Portfel</h1>
+    <div id="lock-body"></div>
+  </div>
+</div>
+
+<div id="app" hidden>
+  <header class="top">
+    <h1 id="title">Pulpit</h1>
+    <button class="icon-btn" data-act="lock" aria-label="Zablokuj">&#128274;</button>
+  </header>
+  <main id="view"></main>
+  <nav class="tabs">
+    <button data-tab="dash" class="on"><span>&#127968;</span>Pulpit</button>
+    <button data-tab="tx"><span>&#128221;</span>Transakcje</button>
+    <button data-tab="inst"><span>&#128200;</span>Instrumenty</button>
+    <button data-tab="an"><span>&#128202;</span>Analiza</button>
+    <button data-tab="set"><span>&#9881;</span>Ustawienia</button>
+  </nav>
+</div>
+
+<dialog id="dlg"><form method="dialog" id="dlg-form"></form></dialog>
+<div id="toast" class="toast" hidden></div>
+
+<script src="calc.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
