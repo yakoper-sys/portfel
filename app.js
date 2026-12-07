@@ -18,14 +18,16 @@
   const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const num = C.num;
 
-  const ACCOUNT_TYPES = { IKE: 'IKE', IKZE: 'IKZE', MAKL: 'Rachunek maklerski', OBL: 'Obligacje skarbowe' };
+  const APP_VERSION = '5 (2026-12-07)';
+  const ACCOUNT_TYPES = { IKE: 'IKE', IKZE: 'IKZE', PPK: 'PPK', MAKL: 'Rachunek maklerski', OBL: 'Obligacje skarbowe' };
+  const SRC = { EE: 'pracownik', ER: 'pracodawca', ST: 'państwo' };
   const CLASSES = ['Akcje', 'Obligacje', 'Rynek pieniężny', 'Mieszane', 'Złoto i surowce', 'Nieruchomości', 'Kryptowaluty', 'Inne'];
   const OLD_CLS = { 'ETF akcyjny': 'Akcje', 'ETF obligacyjny': 'Obligacje', 'Obligacje korporacyjne': 'Obligacje', 'Obligacje skarbowe': 'Obligacje', 'Gotówka': 'Rynek pieniężny' };
   const KIND_DEF_CLS = { STOCK: 'Akcje', ETF: 'Akcje', FUND: 'Mieszane', CRYPTO: 'Kryptowaluty' };
   const CURRENCIES = ['PLN', 'USD', 'EUR', 'GBP', 'CHF'];
   const TX_TYPES = {
     DEP: 'Wpłata', WDR: 'Wypłata', BUY: 'Kupno', SELL: 'Sprzedaż', DIV: 'Dywidenda', INT: 'Odsetki',
-    FEE: 'Opłata / podatek', BOND: 'Zakup obligacji skarbowych', BRED: 'Wykup obligacji'
+    FEE: 'Opłata / podatek', BOND: 'Zakup obligacji skarbowych', BRED: 'Wykup obligacji', PPK: 'Wpłata PPK z zakupem jednostek', OPEN: 'Bilans otwarcia'
   };
 
   function toast(msg, ms) {
@@ -301,6 +303,16 @@
     i.price = parseFloat(v.valuation); i.priceDate = String(v.date).slice(0, 10); if (v.currency) i.currency = v.currency;
     return true;
   }
+  // Wycena jednostki z dnia d albo ostatnia wczesniejsza (do 14 dni wstecz).
+  async function knfPriceAt(i, d) {
+    const from = C.fd(C.addMonths(C.pd(d), 0)); const f2 = new Date(C.pd(d).getTime() - 14 * 864e5).toISOString().slice(0, 10);
+    let url = KNF + '/v1/valuations/units?size=20&sort=date,desc&subfundId=' + encodeURIComponent(i.knf) + '&fromDate=' + f2 + '&toDate=' + from;
+    url += i.knfUnit ? '&unit=' + encodeURIComponent(i.knfUnit) : '&isPrimary=true';
+    const j = JSON.parse(await getText(url));
+    const v = (j.content || []).filter(x => isFinite(parseFloat(x.valuation)) && String(x.date).slice(0, 10) <= d).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+    if (!v) throw new Error('brak wyceny w KNF dla tej daty');
+    return { price: parseFloat(v.valuation), date: String(v.date).slice(0, 10), currency: v.currency };
+  }
   async function stooqClose(sym) {
     const url = 'https://stooq.com/q/l/?s=' + encodeURIComponent(sym.toLowerCase()) + '&f=sd2c&h&e=csv';
     const lines = (await getText(url)).trim().split(/\r?\n/);
@@ -391,7 +403,13 @@
       <div class="card" style="margin-top:10px"><h2>${esc(ACCOUNT_TYPES[acc.type])}</h2><p class="hero num">${money(a.value)}</p>
       <div class="kpis"><div class="kpi"><div class="l">Zysk</div><div class="v num ${sign(a.gain)}">${money(a.gain)}</div></div>
       <div class="kpi"><div class="l">XIRR</div><div class="v num ${sign(a.xirr)}">${pct(a.xirr)}</div></div></div>
-      <div class="btns"><button class="btn" data-act="acc-buy">+ Kup walor</button><button class="btn" data-act="acc-bond">+ Obligacje skarbowe</button>
+      ${acc.type === 'PPK' ? `<div class="kpis"><div class="kpi"><div class="l">Zysk od Twoich wpłat</div><div class="v num ${sign(a.ownGain)}">${money(a.ownGain)}</div></div>
+        <div class="kpi"><div class="l">XIRR od Twoich wpłat</div><div class="v num ${sign(a.ownXirr)}">${pct(a.ownXirr)}</div></div>
+        <div class="kpi"><div class="l">Wpłaty: Ty / pracodawca / państwo</div><div class="v num small">${money(a.src.EE)} / ${money(a.src.ER)} / ${money(a.src.ST)}</div></div>
+        <div class="kpi"><div class="l">Kwota przy zwrocie (szacunek)</div><div class="v num">${a.refund != null ? money(a.refund) : '–'}</div></div></div>
+        <p class="small muted">Zwrot przed 60. r.ż.: bez dopłat państwa, 30% części od pracodawcy trafia do ZUS, 19% podatku od zysku. Szacunek proporcjonalny do wpłat.</p>` : ''}
+      <div class="btns">${acc.type === 'PPK' ? '<button class="btn" data-act="acc-ppk">+ Wpłata PPK</button>' : '<button class="btn" data-act="acc-buy">+ Kup walor</button><button class="btn" data-act="acc-bond">+ Obligacje skarbowe</button>'}
+      <button class="btn sec" data-act="acc-open">Bilans otwarcia</button>
       <button class="btn sec" data-act="acc-dep">Wpłata</button><button class="btn sec" data-act="acc-other">Inna operacja</button>
       <button class="btn sec" data-act="prices">&#8635; Odśwież wyceny</button></div></div>`;
     for (const w of a.warnings) h += `<div class="warn">${esc(w)}</div>`;
@@ -423,7 +441,7 @@
     const txs = S.txs.filter(t => t.accountId === curAcc).sort((x, y) => y.date.localeCompare(x.date)).slice(0, 10);
     if (txs.length) {
       h += '<div class="card"><h2>Ostatnie operacje</h2>';
-      for (const t of txs) { const c = txCash(t); h += `<div class="row click" data-act="edit-tx" data-id="${t.id}"><div class="main"><b>${txLabel(t)}</b><span class="small muted">${t.date}</span></div><div class="right num ${sign(c)}">${c >= 0 ? '+' : ''}${money(c)}</div></div>`; }
+      for (const t of txs) { const c = txCash(t); h += `<div class="row click" data-act="edit-tx" data-id="${t.id}"><div class="main"><b>${txLabel(t)}</b><span class="small muted">${t.date}</span></div>${cashCell(t, c)}</div>`; }
       h += '</div>';
     }
     return h;
@@ -434,14 +452,19 @@
     switch (t.type) {
       case 'BUY': case 'SELL': return `${TX_TYPES[t.type]} ${esc(I ? I.symbol : '?')} · ${N4.format(num(t.qty))} × ${N4.format(num(t.price))} ${esc(I ? I.currency : '')}`;
       case 'BOND': return `Obligacje ${esc(t.bond.series || t.bond.kind)} · ${num(t.qty)} szt.`;
+      case 'OPEN': return `Bilans otwarcia ${esc(I ? I.symbol : '?')} · ${N4.format(num(t.qty))}`;
       case 'BRED': { const L = S.txs.find(x => x.id === t.lotId); return `Wykup ${esc(L ? (L.bond.series || L.bond.kind) : '?')} · ${num(t.qty)} szt.`; }
-      default: return TX_TYPES[t.type] + (I ? ' ' + esc(I.symbol) : '') + (t.note ? ' · ' + esc(t.note) : '');
+      default: return TX_TYPES[t.type] + (t.type === 'DEP' && t.src && t.src !== 'EE' ? ' (' + SRC[t.src] + ')' : '') + (I ? ' ' + esc(I.symbol) : '') + (t.note ? ' · ' + esc(t.note) : '');
     }
   }
   function txCash(t) {
     const q = num(t.qty), fx = num(t.fx) || 1, fee = num(t.fee), a = num(t.amount), ac = num(t.accrued);
     const p = ['BUY', 'SELL'].includes(t.type) ? C.unitValue(instOf(t.instrumentId), t.price) : num(t.price);
     return ({ DEP: a, WDR: -a, DIV: a, INT: a, FEE: -a, BUY: -(q * p * fx + fee + ac), SELL: q * p * fx - fee + ac, BOND: -q * p, BRED: a })[t.type] || 0;
+  }
+  function cashCell(t, c) {
+    if (t.type === 'OPEN') return `<div class="right num muted">${money(num(t.amount))}</div>`;
+    return `<div class="right num ${sign(c)}">${c >= 0 ? '+' : ''}${money(c)}</div>`;
   }
   function viewTx() {
     const list = [...S.txs].sort((a, b) => b.date.localeCompare(a.date) || (b.id > a.id ? 1 : -1));
@@ -451,7 +474,7 @@
       const c = txCash(t);
       h += `<div class="row click" data-act="edit-tx" data-id="${t.id}"><div class="main"><b>${txLabel(t)}</b>
         <span class="small muted">${t.date} · ${esc(accName(t.accountId))}</span></div>
-        <div class="right num ${sign(c)}">${c >= 0 ? '+' : ''}${money(c)}</div></div>`;
+        ${cashCell(t, c)}</div>`;
     }
     return h + '</div><button class="btn fab" data-act="new-tx" aria-label="Dodaj transakcję">+</button>';
   }
@@ -533,6 +556,7 @@
       <p class="small muted">Jeden wiersz: RRRR-MM;wartość, np. 2025-10;2,8. Aplikacja liczy z niej oprocentowanie EDO, COI, ROS, ROD od 2. okresu.</p>
       <label class="f"><textarea id="s-infl" spellcheck="false">${esc(infl)}</textarea></label></div>`;
     h += `<div class="btns"><button class="btn block" data-act="save-set">Zapisz ustawienia</button></div>
+      <p class="small muted" style="text-align:center">Portfel, wersja ${APP_VERSION}</p>
       <div class="card" style="margin-top:12px"><h2>Strefa niebezpieczna</h2><button class="btn danger" data-act="wipe">Usuń wszystkie dane z telefonu</button></div>`;
     return h;
   }
@@ -559,22 +583,45 @@
   const btns = (del) => `<div class="btns"><button class="btn" value="ok">Zapisz</button><button class="btn sec" value="cancel" formnovalidate>Anuluj</button>${del ? '<button class="btn danger" value="del" formnovalidate>Usuń</button>' : ''}</div>`;
   const dec2 = 'inputmode="decimal" autocomplete="off"';
 
+  function lastPpkFund(accId) {
+    const b = S.txs.filter(t => t.accountId === accId && (t.type === 'BUY' || t.type === 'OPEN')).sort((x, y) => y.date.localeCompare(x.date))[0];
+    return b ? b.instrumentId : '';
+  }
   function txForm(t, isNew) {
     const accOpts = S.accounts.map(a => [a.id, a.name]);
     const acc = S.accounts.find(a => a.id === t.accountId) || S.accounts[0];
     t.accountId = acc ? acc.id : '';
     let h = `<h3>${isNew ? 'Nowa transakcja' : 'Edycja transakcji'}</h3>`;
-    h += select('Typ', 'type', t.type, Object.entries(TX_TYPES), 'data-rerender');
+    h += select('Typ', 'type', t.type, Object.entries(TX_TYPES).filter(([k]) => k !== 'PPK' || isNew), 'data-rerender');
     h += field('Data', 'date', t.date, 'type="date" required');
     h += select('Konto', 'accountId', t.accountId, accOpts, 'data-rerender');
-    if (['BUY', 'SELL'].includes(t.type)) {
+    if (t.type === 'OPEN') {
+      const I = instOf(t.instrumentId);
+      const opts = [['', '– wybierz –']].concat(S.instruments.map(i => [i.id, i.symbol + (i.name ? ' – ' + i.name : '') + ' (' + (C.KINDS[i.kind] || '') + ')']), [['__new', '+ Nowy walor…']]);
+      h += select('Walor', 'instrumentId', t.instrumentId || '', opts, 'data-inst required');
+      h += field(I && I.kind === 'FUND' ? 'Liczba jednostek na dzień bilansu' : 'Ilość na dzień bilansu', 'qty', t.qty, dec2 + ' required');
+      h += field('Kwota zainwestowana (PLN) – suma wpłat na ten walor', 'amount', t.amount, dec2 + ' required');
+      if (acc && acc.type === 'PPK') {
+        h += field('W tym: Twoje wpłaty (PLN)', 'srcEE', t.srcEE, dec2);
+        h += field('W tym: wpłaty pracodawcy (PLN)', 'srcER', t.srcER, dec2);
+        h += field('W tym: dopłaty państwa (PLN)', 'srcST', t.srcST, dec2);
+      }
+      h += '<p class="small muted">Data = dzień, od którego liczysz wynik. Bez dokładnej historii XIRR jest przybliżony (cała kwota liczona od tej daty). Aktualną wycenę walor pobierze z KNF/Stooq/CoinGecko albo wpiszesz ją w walorze.</p>';
+    }
+    if (t.type === 'PPK' || (t.type === 'DEP' && acc && acc.type === 'PPK'))
+      h += select('Źródło wpłaty', 'src', t.src || 'EE', Object.entries(SRC));
+    if (['BUY', 'SELL', 'PPK'].includes(t.type)) {
       const I = instOf(t.instrumentId);
       const opts = [['', '– wybierz –']].concat(S.instruments.map(i => [i.id, i.symbol + (i.name ? ' – ' + i.name : '') + ' (' + (C.KINDS[i.kind] || '') + ', ' + i.currency + ')']), [['__new', '+ Nowy walor…']]);
       h += select('Walor', 'instrumentId', t.instrumentId || '', opts, 'data-inst required');
-      h += field(I && I.kind === 'FUND' ? 'Liczba jednostek uczestnictwa' : I && I.kind === 'CRYPTO' ? 'Ilość (np. 0,0125)' : 'Ilość', 'qty', t.qty, dec2 + ' required');
-      h += field(I && I.kind === 'FUND' ? 'Wycena jednostki (' + I.currency + ')' : 'Cena za jednostkę (' + (I ? I.currency : 'waluta waloru') + ')', 'price', t.price, dec2 + ' required');
+      const buy = t.type !== 'SELL';
+      h += field(t.type === 'PPK' ? 'Kwota wpłaty (PLN)' : buy ? 'Kwota zakupu (PLN, z prowizją)' : 'Kwota otrzymana (PLN, po prowizji)', 'amount', t.amount, dec2 + (t.type === 'PPK' ? ' required' : ''));
+      h += field(I && I.kind === 'FUND' ? 'Liczba jednostek uczestnictwa' : I && I.kind === 'CRYPTO' ? 'Ilość (np. 0,0125)' : 'Ilość', 'qty', t.qty, dec2);
+      h += field(I && I.kind === 'FUND' ? 'Wycena jednostki (' + I.currency + ')' : 'Cena za jednostkę (' + (I ? I.currency : 'waluta waloru') + ')', 'price', t.price, dec2);
+      if (I && I.kind === 'FUND' && I.knf) h += '<div class="btns"><button type="button" class="btn sec" id="knf-day">Pobierz wycenę z KNF z dnia transakcji</button></div><p class="small muted" id="knf-day-info"></p>';
+      h += '<p class="small muted">Wpisz 2 z 3 pól: kwota, ilość, cena. Trzecie aplikacja obliczy sama.</p>';
       if (!I || I.currency !== 'PLN') h += field('Kurs waluty do PLN (1 dla PLN)', 'fx', t.fx == null ? (I && S.fx[I.currency] ? S.fx[I.currency].rate : 1) : t.fx, dec2);
-      h += field('Prowizja (PLN)', 'fee', t.fee || 0, dec2);
+      if (t.type !== 'PPK') h += field('Prowizja (PLN)', 'fee', t.fee || 0, dec2);
       if (I && I.kind === 'CRYPTO' && acc && (acc.type === 'IKE' || acc.type === 'IKZE')) h += '<div class="warn">Kryptowalut nie można trzymać na IKE/IKZE.</div>';
     } else if (t.type === 'BOND') {
       const b = t.bond || {};
@@ -592,7 +639,7 @@
       h += select('Partia obligacji', 'lotId', t.lotId, lots.map(l => [l.id, (l.bond.series || l.bond.kind) + ' z ' + l.date + ' (' + l.qty + ' szt.)']), 'required');
       h += field('Liczba wykupionych obligacji', 'qty', t.qty, 'inputmode="numeric" required');
       h += field('Kwota otrzymana na konto (PLN)', 'amount', t.amount, dec2 + ' required');
-    } else {
+    } else if (t.type !== 'OPEN') {
       h += field('Kwota (PLN)', 'amount', t.amount, dec2 + ' required');
       if (['DIV', 'INT', 'FEE'].includes(t.type) && S.instruments.length) h += select('Instrument (opcjonalnie)', 'instrumentId', t.instrumentId || '', [['', '–']].concat(S.instruments.map(i => [i.id, i.symbol])));
     }
@@ -605,9 +652,40 @@
         S.txs = S.txs.filter(x => x.id !== t.id); return false;
       }
       const o = { id: t.id || uid(), type: fd.type, date: fd.date, accountId: fd.accountId, note: fd.note || '' };
-      if (['BUY', 'SELL'].includes(o.type)) {
+      if (o.type === 'DEP' && fd.src) o.src = fd.src;
+      if (o.type === 'OPEN') {
         if (!fd.instrumentId || fd.instrumentId === '__new') throw new Error('Wybierz walor.');
-        Object.assign(o, { instrumentId: fd.instrumentId, qty: num(fd.qty), price: num(fd.price), fx: num(fd.fx) || 1, fee: num(fd.fee) });
+        if (!(num(fd.qty) > 0) || !(num(fd.amount) > 0)) throw new Error('Podaj ilość i kwotę zainwestowaną.');
+        Object.assign(o, { instrumentId: fd.instrumentId, qty: num(fd.qty), amount: num(fd.amount) });
+        if (fd.srcEE !== undefined) Object.assign(o, { srcEE: num(fd.srcEE), srcER: num(fd.srcER), srcST: num(fd.srcST) });
+        const k = S.txs.findIndex(x => x.id === o.id);
+        if (k >= 0) S.txs[k] = o; else S.txs.push(o);
+        return false;
+      }
+      if (['BUY', 'SELL', 'PPK'].includes(o.type)) {
+        if (!fd.instrumentId || fd.instrumentId === '__new') throw new Error('Wybierz walor.');
+        const fx = num(fd.fx) || 1, fee = num(fd.fee), sgn = o.type === 'SELL' ? 1 : -1;
+        let qty = fd.qty === '' ? null : num(fd.qty), price = fd.price === '' ? null : num(fd.price);
+        const amt = fd.amount === '' || fd.amount == null ? null : num(fd.amount);
+        const net = amt == null ? null : amt + sgn * fee; // kwota bez prowizji, w PLN
+        const FI = instOf(fd.instrumentId);
+        if (price == null && FI && FI.kind === 'FUND' && FI.knf) {
+          // brak wyceny w formularzu: pobierz z KNF z dnia transakcji
+          try { price = (await knfPriceAt(FI, o.date)).price; }
+          catch (e) { if (!qty) throw new Error('Nie pobrano wyceny z KNF (' + e.message + '). Wpisz liczbę jednostek z historii TFI.'); }
+        }
+        if (price == null && qty && net != null) price = net / qty / fx;
+        else if (qty == null && price && net != null) qty = net / price / fx;
+        if (!qty || price == null) throw new Error(FI && FI.kind === 'FUND' && !FI.knf
+          ? 'Podaj kwotę i liczbę jednostek (z historii TFI) albo połącz fundusz z KNF w Walory → fundusz → Szukaj.'
+          : 'Podaj 2 z 3 pól: kwota, ilość, cena.');
+        Object.assign(o, { instrumentId: fd.instrumentId, qty, price, fx, fee });
+        if (o.type === 'PPK') {
+          // Wplata PPK = wplata ze zrodla + zakup jednostek za te sama kwote.
+          const amt = num(fd.amount);
+          S.txs.push({ id: uid(), type: 'DEP', src: fd.src || 'EE', date: o.date, accountId: o.accountId, amount: amt, note: o.note });
+          o.type = 'BUY'; o.price = amt / qty / fx;
+        }
       } else if (o.type === 'BOND') {
         const rates = (fd.rates || '').split(/[;\s]+/).map(s => s.trim()).filter(Boolean).map(num);
         Object.assign(o, { qty: Math.round(num(fd.qty)), price: num(fd.price) || 100,
@@ -631,6 +709,38 @@
       return nt;
     };
     $('#dlg-form').querySelectorAll('[data-rerender]').forEach(el => el.addEventListener('change', () => txForm(current(), isNew)));
+    // auto-przeliczenie liczby jednostek z kwoty i ceny
+    const fq = $('#dlg-form');
+    if (['BUY', 'SELL', 'PPK'].includes(t.type) && fq.elements['amount'] && fq.elements['price']) {
+      let auto = !fq.elements['qty'].value;
+      const recalc = () => {
+        const a = fq.elements['amount'].value, p = num(fq.elements['price'].value), fx = fq.elements['fx'] ? num(fq.elements['fx'].value) || 1 : 1;
+        const fee = fq.elements['fee'] ? num(fq.elements['fee'].value) : 0;
+        if (!auto || a === '' || !(p > 0)) return;
+        const net = num(a) + (t.type === 'SELL' ? fee : -fee);
+        fq.elements['qty'].value = String(Math.round(net / p / fx * 1e6) / 1e6).replace('.', ',');
+      };
+      fq.elements['qty'].addEventListener('input', () => { auto = !fq.elements['qty'].value; });
+      ['amount', 'price', 'fee', 'fx'].forEach(n => fq.elements[n] && fq.elements[n].addEventListener('input', recalc));
+      fq.addEventListener('knfprice', recalc);
+    }
+    const kd = $('#knf-day');
+    if (kd) {
+      const I = instOf(t.instrumentId), f = $('#dlg-form');
+      const get = async () => {
+        const d = f.elements['date'].value; if (!d) return;
+        $('#knf-day-info').textContent = 'Pobieram wycenę z ' + d + '…';
+        try {
+          const v = await knfPriceAt(I, d);
+          f.elements['price'].value = String(v.price).replace('.', ',');
+          f.dispatchEvent(new Event('knfprice'));
+          $('#knf-day-info').textContent = 'Wycena ' + v.price + ' ' + (v.currency || '') + ' z dnia ' + v.date + '.';
+        } catch (e) { $('#knf-day-info').textContent = 'Nie pobrano wyceny: ' + e.message; }
+      };
+      kd.onclick = get;
+      f.elements['date'].addEventListener('change', get);
+      if (isNew && !t.price) get();
+    }
     const sel = $('#dlg-form [data-inst]');
     if (sel) sel.addEventListener('change', () => {
       const nt = current(); delete nt.fx;
@@ -769,7 +879,9 @@
         case 'back': tab = 'dash'; render(); break;
         case 'acc-buy': txForm({ type: 'BUY', date: today(), accountId: curAcc }, true); break;
         case 'acc-bond': txForm({ type: 'BOND', date: today(), accountId: curAcc }, true); break;
+        case 'acc-open': txForm({ type: 'OPEN', date: today(), accountId: curAcc }, true); break;
         case 'acc-dep': txForm({ type: 'DEP', date: today(), accountId: curAcc }, true); break;
+        case 'acc-ppk': txForm({ type: 'PPK', src: 'EE', date: today(), accountId: curAcc, instrumentId: lastPpkFund(curAcc) }, true); break;
         case 'acc-other': txForm({ type: 'SELL', date: today(), accountId: curAcc }, true); break;
         case 'pos': instForm(S.instruments.find(i => i.id === id), false); break;
         case 'prices': await refreshPrices(); break;

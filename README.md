@@ -32,6 +32,9 @@ Na Pulpicie dotknij konta (IKE, IKZE, rachunek maklerski…). W widoku konta:
 - **+ Obligacje skarbowe** – EDO, COI, TOS, ROS, ROD, OTS, ROR, DOR.
 - **Wpłata**, **Inna operacja** – sprzedaż, dywidenda, odsetki, opłata, wypłata, wykup obligacji.
 
+**Bilans otwarcia** – dla walorów, które już masz: data, walor, ilość i kwota zainwestowana (dla PPK z podziałem na wpłaty Twoje, pracodawcy i państwa). Gotówkę na koncie wpisz jako wpłatę, a posiadane obligacje skarbowe jako zakup z datą zakupu (z zaznaczonym „Dodaj wpłatę”).
+**PPK** – konto typu PPK, przycisk „+ Wpłata PPK” (źródło wpłaty + zakup jednostek). Widok konta pokazuje zysk i XIRR od Twoich wpłat oraz szacunek kwoty przy zwrocie.
+
 Fundusze (np. Skarbiec24): w formularzu waloru wpisz nazwę funduszu i kliknij „Szukaj”. Aplikacja pobiera dzienną wycenę jednostki z oficjalnego API KNF (wybieramfundusze-api.knf.gov.pl). Kategorię jednostki (np. A) podaj, jeśli masz inną niż podstawowa.
 Kryptowaluty: cena w PLN pobierana z CoinGecko (pole „Identyfikator CoinGecko”, np. `bitcoin`). Aplikacja ostrzega, gdy kryptowaluta jest na IKE/IKZE.
 

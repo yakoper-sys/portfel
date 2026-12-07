@@ -105,15 +105,33 @@
     for (const i of state.instruments) inst[i.id] = i;
     const fxOf = c => (!c || c === 'PLN') ? 1 : (state.fx && state.fx[c] && state.fx[c].rate) || null;
     const acc = {};
-    for (const a of state.accounts) acc[a.id] = { account: a, cash: 0, positions: {}, bonds: {}, flows: [], deposits: 0, withdrawals: 0, warnings: [] };
+    for (const a of state.accounts) acc[a.id] = { account: a, cash: 0, positions: {}, bonds: {}, flows: [], ownFlows: [], src: { EE: 0, ER: 0, ST: 0 }, deposits: 0, withdrawals: 0, warnings: [] };
     const txs = [...state.txs].sort((a, b) => a.date.localeCompare(b.date));
     for (const t of txs) {
       const A = acc[t.accountId];
       if (!A || t.date > today) continue;
       const amount = num(t.amount), qty = num(t.qty), price = num(t.price), fx = num(t.fx) || 1, fee = num(t.fee);
       switch (t.type) {
-        case 'DEP': A.cash += amount; A.deposits += amount; A.flows.push({ d: t.date, a: -amount }); break;
-        case 'WDR': A.cash -= amount; A.withdrawals += amount; A.flows.push({ d: t.date, a: amount }); break;
+        case 'DEP': {
+          // src: EE = pracownik (domyslnie), ER = pracodawca, ST = panstwo (PPK)
+          const src = t.src || 'EE';
+          A.cash += amount; A.deposits += amount; A.flows.push({ d: t.date, a: -amount });
+          A.src[src] = (A.src[src] || 0) + amount;
+          if (src === 'EE') A.ownFlows.push({ d: t.date, a: -amount });
+          break;
+        }
+        case 'OPEN': {
+          // Bilans otwarcia: walor posiadany przed startem ewidencji. Kwota zainwestowana = wplata + zakup (gotowka bez zmian).
+          const parts = { EE: num(t.srcEE), ER: num(t.srcER), ST: num(t.srcST) };
+          const sum = parts.EE + parts.ER + parts.ST;
+          if (!(sum > 0)) parts.EE = amount; else if (Math.abs(sum - amount) > 0.01) parts.EE += amount - sum;
+          A.deposits += amount; A.flows.push({ d: t.date, a: -amount });
+          for (const k in parts) A.src[k] += parts[k];
+          if (parts.EE) A.ownFlows.push({ d: t.date, a: -parts.EE });
+          const p = A.positions[t.instrumentId] || (A.positions[t.instrumentId] = { qty: 0, cost: 0 });
+          p.qty += qty; p.cost += amount; break;
+        }
+        case 'WDR': A.cash -= amount; A.withdrawals += amount; A.flows.push({ d: t.date, a: amount }); A.ownFlows.push({ d: t.date, a: amount }); break;
         case 'DIV': case 'INT': A.cash += amount; break;
         case 'FEE': A.cash -= amount; break;
         case 'BUY': {
@@ -171,7 +189,20 @@
       }
       const flows = A.flows.concat(value > 0 ? [{ d: today, a: value }] : []);
       const r = { account: A.account, cash: A.cash, value, deposits: A.deposits, withdrawals: A.withdrawals,
-        gain: value - A.deposits + A.withdrawals, xirr: xirr(flows), positions: posRows, warnings: A.warnings };
+        gain: value - A.deposits + A.withdrawals, xirr: xirr(flows), positions: posRows, warnings: A.warnings, src: A.src };
+      if (A.account.type === 'PPK') {
+        // Zysk i XIRR liczone od wplat wlasnych: wplaty pracodawcy i panstwa sa czescia zysku.
+        r.ownGain = value - A.src.EE + A.withdrawals;
+        r.ownXirr = xirr(A.ownFlows.concat(value > 0 ? [{ d: today, a: value }] : []));
+        // Szacunek zwrotu (wyplaty przed 60. r.z.): czesc panstwa przepada, 30% czesci pracodawcy idzie do ZUS,
+        // 19% podatku od zysku z czesci wyplacanej. Czesci wartosci proporcjonalne do wplat ze zrodel.
+        const c = A.src.EE + A.src.ER + A.src.ST;
+        if (c > 0 && value > 0) {
+          const vEE = value * A.src.EE / c, vER = value * A.src.ER / c;
+          const paid = vEE + 0.7 * vER, base = A.src.EE + 0.7 * A.src.ER;
+          r.refund = paid - 0.19 * Math.max(0, paid - base);
+        }
+      }
       res.accounts.push(r);
       res.total += value; res.deposits += A.deposits; res.withdrawals += A.withdrawals;
       res.flows.push(...A.flows);
