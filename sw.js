@@ -1,5 +1,5 @@
 /* Service worker: cache plikow aplikacji (dziala offline). Notowania zawsze z sieci. */
-const CACHE = 'portfel-v6';
+const CACHE = 'portfel-v7';
 const FILES = ['./', 'index.html', 'styles.css', 'calc.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

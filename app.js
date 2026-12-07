@@ -18,7 +18,7 @@
   const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const num = C.num;
 
-  const APP_VERSION = '5 (2026-12-07)';
+  const APP_VERSION = '6 (2026-12-07)';
   const ACCOUNT_TYPES = { IKE: 'IKE', IKZE: 'IKZE', PPK: 'PPK', MAKL: 'Rachunek maklerski', OBL: 'Obligacje skarbowe' };
   const SRC = { EE: 'pracownik', ER: 'pracodawca', ST: 'państwo' };
   const CLASSES = ['Akcje', 'Obligacje', 'Rynek pieniężny', 'Mieszane', 'Złoto i surowce', 'Nieruchomości', 'Kryptowaluty', 'Inne'];
@@ -600,13 +600,13 @@
       const opts = [['', '– wybierz –']].concat(S.instruments.map(i => [i.id, i.symbol + (i.name ? ' – ' + i.name : '') + ' (' + (C.KINDS[i.kind] || '') + ')']), [['__new', '+ Nowy walor…']]);
       h += select('Walor', 'instrumentId', t.instrumentId || '', opts, 'data-inst required');
       h += field(I && I.kind === 'FUND' ? 'Liczba jednostek na dzień bilansu' : 'Ilość na dzień bilansu', 'qty', t.qty, dec2 + ' required');
-      h += field('Kwota zainwestowana (PLN) – suma wpłat na ten walor', 'amount', t.amount, dec2 + ' required');
+      h += field('Suma wpłat na ten walor (PLN) – z historii TFI / domu maklerskiego', 'amount', t.amount, dec2);
       if (acc && acc.type === 'PPK') {
         h += field('W tym: Twoje wpłaty (PLN)', 'srcEE', t.srcEE, dec2);
         h += field('W tym: wpłaty pracodawcy (PLN)', 'srcER', t.srcER, dec2);
         h += field('W tym: dopłaty państwa (PLN)', 'srcST', t.srcST, dec2);
       }
-      h += '<p class="small muted">Data = dzień, od którego liczysz wynik. Bez dokładnej historii XIRR jest przybliżony (cała kwota liczona od tej daty). Aktualną wycenę walor pobierze z KNF/Stooq/CoinGecko albo wpiszesz ją w walorze.</p>';
+      h += '<p class="small muted">Data = dzień pierwszej wpłaty (albo środek okresu wpłat). Dokładniejszy XIRR: dodaj kilka bilansów, np. jeden na każdy rok, z sumą wpłat z tego roku i jednostkami nabytymi w tym roku. Puste pole sumy wpłat = aplikacja przyjmie wartość z dnia bilansu i policzy zysk dopiero od tej daty.</p>';
     }
     if (t.type === 'PPK' || (t.type === 'DEP' && acc && acc.type === 'PPK'))
       h += select('Źródło wpłaty', 'src', t.src || 'EE', Object.entries(SRC));
@@ -655,8 +655,19 @@
       if (o.type === 'DEP' && fd.src) o.src = fd.src;
       if (o.type === 'OPEN') {
         if (!fd.instrumentId || fd.instrumentId === '__new') throw new Error('Wybierz walor.');
-        if (!(num(fd.qty) > 0) || !(num(fd.amount) > 0)) throw new Error('Podaj ilość i kwotę zainwestowaną.');
-        Object.assign(o, { instrumentId: fd.instrumentId, qty: num(fd.qty), amount: num(fd.amount) });
+        if (!(num(fd.qty) > 0)) throw new Error('Podaj liczbę jednostek.');
+        let amount = num(fd.amount);
+        if (!(amount > 0)) {
+          // brak kwoty: wartosc z dnia bilansu (KNF z tej daty, inaczej biezaca cena waloru)
+          const OI = instOf(fd.instrumentId);
+          let px = null;
+          if (OI && OI.kind === 'FUND' && OI.knf) { try { px = (await knfPriceAt(OI, o.date)).price; } catch (e) { /* nizej */ } }
+          if (px == null && OI && OI.price != null && OI.price !== '') px = num(OI.price) * (OI.currency === 'PLN' ? 1 : ((S.fx[OI.currency] || {}).rate || 1));
+          if (px == null) throw new Error('Brak wyceny z dnia bilansu. Wpisz kwotę zainwestowaną albo cenę w walorze.');
+          amount = Math.round(num(fd.qty) * px * 100) / 100;
+          o.note = (o.note ? o.note + ' · ' : '') + 'wartość z dnia bilansu';
+        }
+        Object.assign(o, { instrumentId: fd.instrumentId, qty: num(fd.qty), amount });
         if (fd.srcEE !== undefined) Object.assign(o, { srcEE: num(fd.srcEE), srcER: num(fd.srcER), srcST: num(fd.srcST) });
         const k = S.txs.findIndex(x => x.id === o.id);
         if (k >= 0) S.txs[k] = o; else S.txs.push(o);
